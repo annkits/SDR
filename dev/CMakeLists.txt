@@ -10,5 +10,5 @@ option(PLUTO_TIMESTAMP "Build pluto with timestamp" ON)
 # RF frontend driver
 find_package(SoapySDR REQUIRED)
 
-add_executable(main main.cpp)
+add_executable(main main.cpp radio.cpp udp.cpp packet.cpp)
 target_link_libraries(main ${SoapySDR_LIBRARIES})

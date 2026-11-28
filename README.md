@@ -23,6 +23,19 @@
 | `libiio/` | Библиотека libiio v0.26 (субмодуль) |
 | `libad9361-iio/` | Библиотека libad9361 (субмодуль) |
 
+В каталоге `dev/` код разделён по задачам.
+
+| Файл | Назначение |
+|------|------------|
+| [`main.cpp`](dev/main.cpp) | Разбор аргументов и запуск RX или TX |
+| [`radio.cpp`](dev/radio.cpp) | Настройка PlutoSDR, потоки RX/TX и запись отсчётов в PCM |
+| [`udp.cpp`](dev/udp.cpp) | Отправка I/Q-отсчётов и обработка команд управления по UDP |
+| [`packet.cpp`](dev/packet.cpp) | Формирование пакетов BPSK/QPSK |
+| [`read.py`](dev/read.py) | Разбор аргументов и запуск просмотра PCM-файла или режима `live` |
+| [`iq_viewer/gui.py`](dev/iq_viewer/gui.py) | Интерфейс ImGui и графики |
+| [`iq_viewer/dsp.py`](dev/iq_viewer/dsp.py) | Чтение PCM, поиск пакетов, определение модуляции и декодирование |
+| [`iq_viewer/live.py`](dev/iq_viewer/live.py) | Приём UDP-отсчётов в кольцевой буфер и управление SDR |
+
 ---
 
 ## Лабораторные работы
@@ -79,7 +92,8 @@ cmake .. && make
 В `dev/rx_down.pcm` лежат тестовые данные, принятые SDR по каналу downlink (RX Gain = 20).
 
 → [Отчёт](reports/lab4_report.md) (описывает код из коммита `e4d4a79`)  
-→ Код: [`dev/main.cpp`](dev/main.cpp), [`dev/read.py`](dev/read.py)  
+→ Точки входа: [`dev/main.cpp`](dev/main.cpp), [`dev/read.py`](dev/read.py)
+
 → Черновые отдельные программы приёма и передачи (CMake их не собирает): [`dev/rx_only.cpp`](dev/rx_only.cpp), [`dev/tx_only.cpp`](dev/tx_only.cpp)
 
 ### Lab 5 — BPSK и символьная синхронизация
