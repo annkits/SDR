@@ -41,6 +41,53 @@ def load(name):
     return data[0:2 * n:2] + 1j * data[1:2 * n:2]
 
 
+def interpolate_iq(samples, position):
+    left = int(position)
+    fraction = position - left
+
+    if fraction == 0.0:
+        return samples[left]
+
+    return samples[left] + fraction * (samples[left + 1] - samples[left])
+
+
+def gardner_symbols(mf, t0, n_symbols, sps, power, kp, ki):
+    if not np.isfinite(power) or power <= 0:
+        return None
+
+    last = len(mf) - 1
+    if not 0 <= t0 <= last:
+        return None
+
+    received = np.empty(n_symbols, dtype=mf.dtype)
+    positions = np.empty(n_symbols, dtype=float)
+
+    t_prev = t0
+    prev = interpolate_iq(mf, t_prev)
+    received[0] = prev
+    positions[0] = t_prev
+
+    period = float(sps)
+    t = t_prev + period
+
+    for k in range(1, n_symbols):
+        if not t_prev < t <= last:
+            return None
+
+        cur = interpolate_iq(mf, t)
+        mid = interpolate_iq(mf, (t_prev + t) / 2)
+        error = np.real(np.conj(mid) * (prev - cur)) / power
+
+        received[k] = cur
+        positions[k] = t
+
+        period += ki * error
+        t_prev, prev = t, cur
+        t = t_prev + period + kp * error
+
+    return received, positions
+
+
 def find_packets(complex_signal, amplitude, sps, win, margin):
     # ---------------- Символьная синхронизация ----------------
     # Преамбула всегда BPSK (Баркер-13 в I), данные - BPSK или QPSK
@@ -58,6 +105,7 @@ def find_packets(complex_signal, amplitude, sps, win, margin):
 
     starts = []
     taus = []
+    timing_corrections = []
     symbols = []
     next_free = 0             # раньше этого отсчета новый пакет не ищем
 
@@ -84,18 +132,38 @@ def find_packets(complex_signal, amplitude, sps, win, margin):
         blk = mf[start:start + n_symbols * sps].reshape(n_symbols, sps)
         tau = int(np.argmax(np.sum(np.abs(blk) ** 2, axis=0)))
 
-        # 5. Символы данных: поворот на фазу преамбулы, мощность приводится к 1
-        data = blk[len(PREAMBLE):, tau] * np.exp(-1j * np.angle(corr[p]))
+        t0 = float(start + tau)
+        power = float(np.mean(np.abs(blk[:, tau]) ** 2))
+
+        tracked = gardner_symbols(
+            mf,
+            t0=t0,
+            n_symbols=n_symbols,
+            sps=sps,
+            power=power,
+            kp=0.1,
+            ki=0.001,
+        )
+        if tracked is None:
+            continue
+
+        received, positions = tracked
+
+        # Убираем преамбулу, компенсируем фазу и нормируем мощность.
+        data = received[len(PREAMBLE):] * np.exp(-1j * np.angle(corr[p]))
         data /= np.sqrt(np.mean(np.abs(data) ** 2))
 
         starts.append(r - margin + p)
         taus.append(sps // 2 + tau)
+        nominal_last = positions[0] + (n_symbols - 1) * sps
+        timing_corrections.append(float(positions[-1] - nominal_last))
         symbols.append(data)
 
     return {
         "threshold": (lo + hi) / 2,
         "starts": np.array(starts, dtype=np.int64),
         "taus": taus,
+        "timing_corrections": timing_corrections,
         # строка - пакет, столбец - символ данных
         "symbols": np.array(symbols) if symbols else np.zeros((0, 0), dtype=complex),
     }
@@ -116,6 +184,8 @@ def merge_packets(old, new, oldest):
         "starts": np.concatenate((old["starts"][keep], new["starts"][add])),
         "taus": [t for t, k in zip(old["taus"], keep) if k]
                 + [t for t, a in zip(new["taus"], add) if a],
+        "timing_corrections": [c for c, k in zip(old["timing_corrections"], keep) if k]
+                              + [c for c, a in zip(new["timing_corrections"], add) if a],
         "symbols": np.concatenate(symbols) if symbols else np.zeros((0, 0), dtype=complex),
     }
 

@@ -681,8 +681,7 @@ class App:
         implot.end_plot()
 
     def timing_plot(self, height):
-        # Гистограмма момента отсчета: при хорошей синхронизации - один столбец
-        if not implot.begin_plot("Момент отсчета в символе", imgui.ImVec2(-1, height),
+        if not implot.begin_plot("Начальный сдвиг отсчёта", imgui.ImVec2(-1, height),
                                  implot.Flags_.no_legend):
             return
         implot.setup_axes("Сдвиг от начала пакета, отсч.", "Пакетов",
@@ -752,7 +751,14 @@ class App:
         imgui.end_child()
         imgui.same_line()
         imgui.begin_child("stats", imgui.ImVec2(0, avail.y))
-        self.timing_plot((avail.y - imgui.get_style().item_spacing.y) / 2)
+        has_packets = self.result is not None and len(self.result["taus"]) > 0
+        spacing = imgui.get_style().item_spacing.y
+        line_height = imgui.get_text_line_height_with_spacing() if has_packets else 0
+        self.timing_plot(max(1, (avail.y - spacing - line_height) / 2))
+        if has_packets:
+            shift = self.result["taus"][-1]
+            correction = self.result["timing_corrections"][-1]
+            imgui.text(f"Гарднер · начальный сдвиг {shift} отсч. · к концу пакета {correction:+.2f} отсч.")
         self.errors_plot()
         imgui.end_child()
 
