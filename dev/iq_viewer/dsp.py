@@ -46,14 +46,17 @@ def interpolate_iq(samples, position):
     fraction = position - left
 
     if fraction == 0.0:
+        # Для целой позиции правый сосед не нужен, в том числе в конце буфера
         return samples[left]
 
     return samples[left] + fraction * (samples[left + 1] - samples[left])
 
 
-def gardner_symbols(mf, t0, n_symbols, sps, power, kp, ki):
+def recover_symbols(mf, t0, n_symbols, sps, power, kp, ki, phase_rotation=1.0, use_mm=False):
     if not np.isfinite(power) or power <= 0:
         return None
+
+    amplitude = np.sqrt(power)  # Мюллер–Мюллер умножает отсчет на знак, Гарднер - два отсчета
 
     last = len(mf) - 1
     if not 0 <= t0 <= last:
@@ -75,12 +78,22 @@ def gardner_symbols(mf, t0, n_symbols, sps, power, kp, ki):
             return None
 
         cur = interpolate_iq(mf, t)
-        mid = interpolate_iq(mf, (t_prev + t) / 2)
-        error = np.real(np.conj(mid) * (prev - cur)) / power
+
+        # Мюллер–Мюллер включается, когда оба символа пары уже относятся к данным
+        if use_mm and k > len(PREAMBLE):
+            # После поворота по преамбуле знак I можно использовать и для BPSK, и для QPSK
+            prev_i = (prev * phase_rotation).real / amplitude
+            cur_i = (cur * phase_rotation).real / amplitude
+            error = cur_i * np.sign(prev_i) - prev_i * np.sign(cur_i)
+        else:
+            # Гарднер берет значение сигнала в середине интервала между символами
+            mid = interpolate_iq(mf, (t_prev + t) / 2)
+            error = np.real(np.conj(mid) * (prev - cur)) / power
 
         received[k] = cur
         positions[k] = t
 
+        # ki накапливает поправку к периоду, kp сдвигает следующий отсчет
         period += ki * error
         t_prev, prev = t, cur
         t = t_prev + period + kp * error
@@ -135,7 +148,10 @@ def find_packets(complex_signal, amplitude, sps, win, margin):
         t0 = float(start + tau)
         power = float(np.mean(np.abs(blk[:, tau]) ** 2))
 
-        tracked = gardner_symbols(
+        phase_rotation = np.exp(-1j * np.angle(corr[p]))
+
+        # 5. Уточняем моменты отсчета: Гарднер на преамбуле, Мюллер–Мюллер на данных
+        tracked = recover_symbols(
             mf,
             t0=t0,
             n_symbols=n_symbols,
@@ -143,6 +159,8 @@ def find_packets(complex_signal, amplitude, sps, win, margin):
             power=power,
             kp=0.1,
             ki=0.001,
+            phase_rotation=phase_rotation,
+            use_mm=True,
         )
         if tracked is None:
             continue
@@ -150,11 +168,12 @@ def find_packets(complex_signal, amplitude, sps, win, margin):
         received, positions = tracked
 
         # Убираем преамбулу, компенсируем фазу и нормируем мощность.
-        data = received[len(PREAMBLE):] * np.exp(-1j * np.angle(corr[p]))
+        data = received[len(PREAMBLE):] * phase_rotation
         data /= np.sqrt(np.mean(np.abs(data) ** 2))
 
         starts.append(r - margin + p)
         taus.append(sps // 2 + tau)
+        # Поправка для GUI: сдвиг последнего символа относительно сетки с шагом SPS
         nominal_last = positions[0] + (n_symbols - 1) * sps
         timing_corrections.append(float(positions[-1] - nominal_last))
         symbols.append(data)

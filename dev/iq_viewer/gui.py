@@ -758,7 +758,7 @@ class App:
         if has_packets:
             shift = self.result["taus"][-1]
             correction = self.result["timing_corrections"][-1]
-            imgui.text(f"Гарднер · начальный сдвиг {shift} отсч. · к концу пакета {correction:+.2f} отсч.")
+            imgui.text(f"Синхронизация · начальный сдвиг {shift} отсч. · к концу пакета {correction:+.2f} отсч.")
         self.errors_plot()
         imgui.end_child()
 
