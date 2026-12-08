@@ -101,12 +101,49 @@ def recover_symbols(mf, t0, n_symbols, sps, power, kp, ki, phase_rotation=1.0, u
     return received, positions
 
 
-def find_packets(complex_signal, amplitude, sps, win, margin):
+def recover_carrier(symbols, preamble, modulation):
+    data = symbols[len(preamble):]
+    if not data.size:
+        return data
+
+    amplitude = np.sqrt(np.mean(np.abs(data) ** 2))
+    if not np.isfinite(amplitude) or amplitude <= 0:
+        return data
+    symbols = symbols / amplitude
+    if modulation is None:
+        # На коротком участке остаточный сдвиг меньше размывает моменты.
+        prefix = symbols[len(preamble):len(preamble) + 32]
+        modulation, _, _ = detect_modulation(prefix[None, :])
+
+    alpha = 0.0315
+    beta = 0.000252
+    phase = 0.0
+    omega = 0.0  # радиан на символ
+    corrected = np.empty_like(symbols)
+    for k, symbol in enumerate(symbols):
+        y = symbol * np.exp(-1j * phase)
+        corrected[k] = y
+        if k < len(preamble):
+            error = preamble[k] * y.imag
+        elif modulation == "BPSK":
+            error = np.sign(y.real) * y.imag
+        elif modulation == "QPSK":
+            error = (np.sign(y.real) * y.imag - np.sign(y.imag) * y.real) / np.sqrt(2)
+        else:
+            error = 0.0
+        omega += beta * error
+        phase = (phase + omega + alpha * error + np.pi) % (2 * np.pi) - np.pi
+
+    return corrected[len(preamble):]
+
+
+def find_packets(complex_signal, amplitude, sps, win, margin, modulation=None):
     # ---------------- Символьная синхронизация ----------------
     # Преамбула всегда BPSK (Баркер-13 в I), данные - BPSK или QPSK
     n_symbols = BUFFER // sps
     # Преамбула в отсчетах: 0 -> -1, 1 -> +1, каждый символ SPS раз
-    template = np.repeat(2.0 * PREAMBLE - 1, sps)
+    preamble = 2.0 * PREAMBLE - 1
+    template = np.repeat(preamble, sps)
 
     # 1. Поиск пакетов по энергии: порог посередине между шумом и сигналом
     env = np.convolve(amplitude, np.ones(win) / win, mode='same')
@@ -130,6 +167,21 @@ def find_packets(complex_signal, amplitude, sps, win, margin):
         if above_sum[r + BUFFER] - above_sum[r] < 0.8 * BUFFER:  # выброс шума
             continue
         seg = complex_signal[r - margin:r + BUFFER + margin]
+
+        order = 4
+        guard = margin
+        payload_start = margin + len(PREAMBLE) * sps + guard
+        payload_end = margin + BUFFER - guard
+        payload = seg[payload_start : payload_end]
+
+        if payload.size >= 4:
+            window = np.hanning(payload.size)
+            spectrum = np.fft.fft(payload**order * window)
+            peak = np.argmax(np.abs(spectrum))
+            cfo_per_sample = np.fft.fftfreq(payload.size)[peak] / order
+
+            n = np.arange(seg.size)
+            seg = seg * np.exp(-2j * np.pi * cfo_per_sample * n)
 
         # 2. Корреляция с преамбулой: пик - начало пакета, фаза пика - фаза несущей
         corr = np.correlate(seg[:2 * margin + len(template)], template, mode='valid')
@@ -167,9 +219,7 @@ def find_packets(complex_signal, amplitude, sps, win, margin):
 
         received, positions = tracked
 
-        # Убираем преамбулу, компенсируем фазу и нормируем мощность.
-        data = received[len(PREAMBLE):] * phase_rotation
-        data /= np.sqrt(np.mean(np.abs(data) ** 2))
+        data = recover_carrier(received * phase_rotation, preamble, modulation)
 
         starts.append(r - margin + p)
         taus.append(sps // 2 + tau)

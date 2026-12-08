@@ -254,11 +254,13 @@ class App:
         while True:
             time.sleep(LIVE_PERIOD)
             sps, win, margin = self.sps, self.win, self.margin
-            if self.force_find or r.restarts != restarts or (sps, win, margin) != params:
+            modulation = self.selected_modulation()
+            search_params = (sps, win, margin, modulation)
+            if self.force_find or r.restarts != restarts or search_params != params:
                 # Параметры изменились или ./main rx перезапущен: заново по всему буферу
                 self.force_find = False
                 restarts = r.restarts
-                found, params, searched = None, (sps, win, margin), 0
+                found, params, searched = None, search_params, 0
             elif self.paused or r.samples == searched:
                 continue
             # Захватываем и конец прошлого участка: пакет, обрезанный его краем, найдется целиком
@@ -266,7 +268,7 @@ class App:
             if len(signal) < BUFFER + 2 * margin:
                 continue
             end = offset + len(signal)
-            result = find_packets(signal, np.abs(signal), sps, win, margin)
+            result = find_packets(signal, np.abs(signal), sps, win, margin, modulation)
             result["starts"] += offset
             found = merge_packets(found, result, end - LIVE_SAMPLES)
             searched = end
@@ -326,12 +328,15 @@ class App:
         self.window = min(self.window, int(LIVE_SAMPLES - self.lag))
         self.view = ((self.play - self.window) * 1e3 / FS, self.play * 1e3 / FS)
 
+    def selected_modulation(self):
+        return MODULATIONS[self.mod_choice] if self.mod_choice else None
+
     def find(self):
         if self.receiver is not None and not self.paused:
             self.force_find = True    # live: поиск в фоновом потоке
             return
         self.result = find_packets(self.signal, self.amplitude,
-                                   self.sps, self.win, self.margin)
+                                   self.sps, self.win, self.margin, self.selected_modulation())
         self.result["starts"] += self.offset
         symbols = self.result["symbols"]
         self.detected = detect_modulation(symbols) if len(symbols) else None
@@ -513,7 +518,9 @@ class App:
             return
         if begin_props("modulation"):
             prop("Модуляция")
-            _, self.mod_choice = imgui.combo("##modulation", self.mod_choice, MODULATIONS)
+            changed, self.mod_choice = imgui.combo("##modulation", self.mod_choice, MODULATIONS)
+            if changed and self.signal is not None:
+                self.find()
             if self.detected:
                 name, m2, m4 = self.detected
                 value("Определена", name or "нет", ACCENT if name else WARN,
