@@ -3,8 +3,9 @@ import os
 import numpy as np
 
 FS = 1e6                  # частота дискретизации, как в main.cpp
-BUFFER = 1920             # отсчетов в пакете
+BUFFER = 32768            # длина пакета по умолчанию, как TX MTU на PlutoSDR
 PREAMBLE = np.array([1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 1, 0, 1], dtype=np.uint8)  # Баркер-13
+MIN_PREAMBLE_CORRELATION = 0.65
 
 MODULATIONS = ("Авто", "BPSK", "QPSK")
 # Идеальные точки созвездий при единичной средней мощности
@@ -137,13 +138,28 @@ def recover_carrier(symbols, preamble, modulation):
     return corrected[len(preamble):]
 
 
-def find_packets(complex_signal, amplitude, sps, win, margin, modulation=None):
+def estimate_carrier_offset(payload):
+    """Грубая оценка сдвига несущей в циклах на отсчёт."""
+    spectrum = np.abs(np.fft.fft(payload**4 * np.hanning(payload.size)))
+    peak = int(np.argmax(spectrum))
+    left, center, right = spectrum[(peak + np.array([-1, 0, 1])) % payload.size]
+    fraction = 0.0
+    if 0 < min(left, right) and center > max(left, right):
+        left, center, right = np.log([left, center, right])
+        fraction = 0.5 * (left - right) / (left - 2 * center + right)
+    frequency = (peak + fraction) / payload.size
+    return ((frequency + 0.5) % 1.0 - 0.5) / 4
+
+
+def find_packets(complex_signal, amplitude, sps, win, margin, modulation=None, packet_samples=BUFFER):
     # ---------------- Символьная синхронизация ----------------
     # Преамбула всегда BPSK (Баркер-13 в I), данные - BPSK или QPSK
-    n_symbols = BUFFER // sps
+    n_symbols = packet_samples // sps
     # Преамбула в отсчетах: 0 -> -1, 1 -> +1, каждый символ SPS раз
     preamble = 2.0 * PREAMBLE - 1
     template = np.repeat(preamble, sps)
+    preamble_positions = np.arange(len(preamble)) - (len(preamble) - 1) / 2
+    sample_positions = np.arange(packet_samples + 2 * margin)
 
     # 1. Поиск пакетов по энергии: порог посередине между шумом и сигналом
     env = np.convolve(amplitude, np.ones(win) / win, mode='same')
@@ -159,34 +175,47 @@ def find_packets(complex_signal, amplitude, sps, win, margin, modulation=None):
     symbols = []
     next_free = 0             # раньше этого отсчета новый пакет не ищем
 
+    if n_symbols <= len(preamble):
+        rises = ()
     for r in rises:
         if r < next_free:     # фронт внутри уже найденного пакета
             continue
-        if r < margin or r + BUFFER + margin > len(complex_signal):
+        if r < margin or r + packet_samples + margin > len(complex_signal):
             continue
-        if above_sum[r + BUFFER] - above_sum[r] < 0.8 * BUFFER:  # выброс шума
+        if above_sum[r + packet_samples] - above_sum[r] < 0.8 * packet_samples:  # выброс шума
             continue
-        seg = complex_signal[r - margin:r + BUFFER + margin]
+        seg = complex_signal[r - margin:r + packet_samples + margin]
 
-        order = 4
         guard = margin
         payload_start = margin + len(PREAMBLE) * sps + guard
-        payload_end = margin + BUFFER - guard
+        payload_end = margin + packet_samples - guard
         payload = seg[payload_start : payload_end]
 
         if payload.size >= 4:
-            window = np.hanning(payload.size)
-            spectrum = np.fft.fft(payload**order * window)
-            peak = np.argmax(np.abs(spectrum))
-            cfo_per_sample = np.fft.fftfreq(payload.size)[peak] / order
-
-            n = np.arange(seg.size)
-            seg = seg * np.exp(-2j * np.pi * cfo_per_sample * n)
+            cfo_per_sample = estimate_carrier_offset(payload)
+            seg = seg * np.exp(-2j * np.pi * cfo_per_sample * sample_positions)
 
         # 2. Корреляция с преамбулой: пик - начало пакета, фаза пика - фаза несущей
-        corr = np.correlate(seg[:2 * margin + len(template)], template, mode='valid')
+        search = seg[:2 * margin + len(template)]
+        corr = np.correlate(search, template, mode='valid')
         p = int(np.argmax(np.abs(corr)))
-        next_free = r - margin + p + BUFFER
+        prefix = seg[p:p + len(template)]
+        norm = np.linalg.norm(prefix) * np.sqrt(len(template))
+        if norm <= 0 or abs(corr[p]) < MIN_PREAMBLE_CORRELATION * norm:
+            continue
+
+        # Убираем знаки известных символов и оцениваем наклон остаточной фазы.
+        known = prefix.reshape(len(preamble), sps).sum(axis=1) * preamble
+        phases = np.unwrap(np.angle(known))
+        residual = (preamble_positions @ phases) / (preamble_positions @ preamble_positions)
+        residual /= 2 * np.pi * sps
+        # После грубой оценки допускаем уточнение в пределах одного FFT-бина.
+        if payload.size >= 4 and abs(residual) <= 1 / (4 * payload.size):
+            centered = sample_positions - (p + (len(template) - 1) / 2)
+            seg = seg * np.exp(-2j * np.pi * residual * centered)
+            preamble_corr = seg[p:p + len(template)] @ template
+        else:
+            preamble_corr = corr[p]
 
         # 3. Согласованный фильтр: импульс прямоугольный, фильтр - сумма SPS отсчетов
         mf = np.convolve(seg, np.ones(sps), mode='full')
@@ -200,7 +229,7 @@ def find_packets(complex_signal, amplitude, sps, win, margin, modulation=None):
         t0 = float(start + tau)
         power = float(np.mean(np.abs(blk[:, tau]) ** 2))
 
-        phase_rotation = np.exp(-1j * np.angle(corr[p]))
+        phase_rotation = np.exp(-1j * np.angle(preamble_corr))
 
         # 5. Уточняем моменты отсчета: Гарднер на преамбуле, Мюллер–Мюллер на данных
         tracked = recover_symbols(
@@ -221,6 +250,7 @@ def find_packets(complex_signal, amplitude, sps, win, margin, modulation=None):
 
         data = recover_carrier(received * phase_rotation, preamble, modulation)
 
+        next_free = r - margin + p + packet_samples
         starts.append(r - margin + p)
         taus.append(sps // 2 + tau)
         # Поправка для GUI: сдвиг последнего символа относительно сетки с шагом SPS
@@ -238,15 +268,15 @@ def find_packets(complex_signal, amplitude, sps, win, margin, modulation=None):
     }
 
 
-def merge_packets(old, new, oldest):
+def merge_packets(old, new, oldest, packet_samples=BUFFER):
     # Live: пакеты, найденные раньше (кроме начавшихся до отсчета oldest - они ушли
     # из буфера), плюс новые. Участки поиска перекрываются, поэтому новый пакет,
     # начавшийся не позже последнего старого (с точностью до полпакета), - повтор
     if old is None:
         return new
     keep = old["starts"] >= oldest
-    last = old["starts"][-1] if len(old["starts"]) else -BUFFER
-    add = new["starts"] > last + BUFFER // 2
+    last = old["starts"][-1] if len(old["starts"]) else -packet_samples
+    add = new["starts"] > last + packet_samples // 2
     symbols = [s for s in (old["symbols"][keep], new["symbols"][add]) if s.size]
     return {
         "threshold": new["threshold"],

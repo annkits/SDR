@@ -167,7 +167,8 @@ def grade(x, good, warn):
 
 
 class App:
-    def __init__(self, path, modulation="Авто", receiver=None):
+    def __init__(self, path, modulation="Авто", receiver=None, packet_samples=BUFFER):
+        self.packet_samples = packet_samples
         self.path = path
         self.receiver = receiver  # None - файл, иначе прием по UDP
         self.error = ""
@@ -175,7 +176,7 @@ class App:
         self.amplitude = None
         self.offset = 0           # номер отсчета signal[0] (в live - с начала приема)
         self.view = None          # (t0, t1) в мс, применяется на следующем кадре
-        self.window = 20000       # ширина окна просмотра, отсчетов
+        self.window = max(20000, 2 * packet_samples)  # ширина окна просмотра, отсчётов
         self.cur = (0.0, 0.0)     # видимый диапазон, мс
         self.styled = False       # тема применяется на первом кадре
 
@@ -264,19 +265,20 @@ class App:
             elif self.paused or r.samples == searched:
                 continue
             # Захватываем и конец прошлого участка: пакет, обрезанный его краем, найдется целиком
-            offset, signal = r.snapshot(searched - BUFFER - 2 * margin)
-            if len(signal) < BUFFER + 2 * margin:
+            offset, signal = r.snapshot(searched - self.packet_samples - 2 * margin)
+            if len(signal) < self.packet_samples + 2 * margin:
                 continue
             end = offset + len(signal)
-            result = find_packets(signal, np.abs(signal), sps, win, margin, modulation)
+            result = find_packets(signal, np.abs(signal), sps, win, margin, modulation,
+                                  self.packet_samples)
             result["starts"] += offset
-            found = merge_packets(found, result, end - LIVE_SAMPLES)
+            found = merge_packets(found, result, end - LIVE_SAMPLES, self.packet_samples)
             searched = end
             symbols = found["symbols"]
             detected = detect_modulation(symbols) if len(symbols) else None
-            # Пакет, начавшийся позже end - BUFFER - margin, еще не может быть найден
+            # Оставляем запас для пакета, который ещё не принят целиком.
             with self.pending_lock:
-                self.pending = (found, detected, end - BUFFER - margin)
+                self.pending = (found, detected, end - self.packet_samples - margin)
 
     def update_live(self):
         # Каждый кадр: свежие отсчеты из кольцевого буфера и плавный сдвиг окна
@@ -336,7 +338,8 @@ class App:
             self.force_find = True    # live: поиск в фоновом потоке
             return
         self.result = find_packets(self.signal, self.amplitude,
-                                   self.sps, self.win, self.margin, self.selected_modulation())
+                                   self.sps, self.win, self.margin, self.selected_modulation(),
+                                   self.packet_samples)
         self.result["starts"] += self.offset
         symbols = self.result["symbols"]
         self.detected = detect_modulation(symbols) if len(symbols) else None
@@ -614,7 +617,7 @@ class App:
         else:
             i = np.searchsorted(starts, center - 1, side='left') - 1
         i = int(np.clip(i, 0, len(starts) - 1))
-        self.set_view(int(starts[i]) + BUFFER // 2)
+        self.set_view(int(starts[i]) + self.packet_samples // 2)
 
     def amplitude_plot(self, height):
         n = len(self.signal)
@@ -721,7 +724,7 @@ class App:
             implot.setup_axis_limits(implot.ImAxis_.y1, 0, max(1, errors.max()) * 1.15,
                                      imgui.Cond_.always)
             t = self.result["starts"] * 1e3 / FS
-            implot.plot_bars("Ошибок", t, errors.astype(np.float64), BUFFER * 1e3 / FS,
+            implot.plot_bars("Ошибок", t, errors.astype(np.float64), self.packet_samples * 1e3 / FS,
                              **style(fill_color=BAD, line_color=BAD))
             # Область, видимая на графике амплитуды
             implot.plot_inf_lines("Окно", np.array(self.cur), **style(line_color=GREY))
@@ -794,8 +797,8 @@ def load_fonts():
     hello_imgui.load_font("fonts/DroidSans.ttf", 15.0, font_params)
 
 
-def run(path, modulation, receiver, title, live):
-    app = App(path, modulation, receiver)
+def run(path, modulation, receiver, title, live, packet_samples=BUFFER):
+    app = App(path, modulation, receiver, packet_samples)
     params = hello_imgui.RunnerParams()
     params.callbacks.show_gui = app.gui
     params.app_window_params.window_title = title
