@@ -499,7 +499,7 @@ class App:
         if not section(fa.ICON_FA_SLIDERS_H, "Поиск пакетов"):
             return
         if begin_props("sync"):
-            prop("Отсч. на символ", "SPS: должно совпадать с передатчиком (main.cpp)")
+            prop("Отсч. на символ", "SPS: должно совпадать с передатчиком (include/packet.h)")
             _, self.sps = imgui.input_int("##sps", self.sps)
             prop("Окно огибающей", "Длина скользящего среднего амплитуды, отсчетов. "
                  "Сглаживает огибающую перед сравнением с порогом")

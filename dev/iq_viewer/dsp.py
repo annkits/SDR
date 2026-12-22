@@ -3,7 +3,7 @@ import os
 
 import numpy as np
 
-FS = 1e6                  # частота дискретизации, как в main.cpp
+FS = 1e6                  # частота дискретизации, как в src/radio.cpp
 BUFFER = 32768            # длина пакета по умолчанию, как TX MTU на PlutoSDR
 PREAMBLE = np.array([1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 1, 0, 1], dtype=np.uint8)  # Баркер-13
 MIN_PREAMBLE_CORRELATION = 0.65
@@ -16,7 +16,7 @@ IDEAL = {
 }
 
 
-# Генератор PRBS-9 как в main.cpp (x^9 + x^5 + 1, сброс в начале каждого пакета)
+# Генератор PRBS-9 как в src/packet.cpp (x^9 + x^5 + 1, сброс в начале каждого пакета)
 PRBS9_SEED = 0x1FF
 
 
@@ -326,7 +326,7 @@ def evm(symbols, modulation):
 
 
 def decode(symbols, modulation):
-    # Решение по знаку: BPSK - бит из I; QPSK - пара бит (I, Q), как в main.cpp.
+    # Решение по знаку: BPSK - бит из I; QPSK - пара бит (I, Q), как в src/packet.cpp.
     # symbols - строки-пакеты, результат - строки бит
     if modulation == "BPSK":
         return (symbols.real > 0).astype(np.uint8)
