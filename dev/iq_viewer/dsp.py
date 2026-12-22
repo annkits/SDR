@@ -1,3 +1,4 @@
+import binascii
 import os
 
 import numpy as np
@@ -319,7 +320,23 @@ def decode(symbols, modulation):
     return bits
 
 
+# Фиксированный размер позволяет найти PRBS даже при ошибке в поле длины.
+TEXT_BYTES = 9
+FRAME_BITS = (1 + TEXT_BYTES + 2) * 8
+
+
+def read_message(bits):
+    if len(bits) < FRAME_BITS:
+        return None, "Неполный пакет"
+    frame = np.packbits(bits[:FRAME_BITS]).tobytes()
+    if frame[0] != TEXT_BYTES:
+        return None, "Неверная длина сообщения"
+    valid = binascii.crc_hqx(frame[:-2], 0xffff) == int.from_bytes(frame[-2:], "big")
+    text = frame[1:-2].decode("utf-8", errors="replace")
+    text = "".join(c if c.isprintable() else "?" for c in text)
+    return text, None if valid else "Ошибка CRC-16"
+
+
 def bit_errors(symbols, modulation):
-    # Ошибки по пакетам: сравнение с эталонной PRBS-9
-    bits = decode(symbols, modulation)
+    bits = decode(symbols, modulation)[:, FRAME_BITS:]
     return np.sum(bits != prbs9(bits.shape[1])[None, :], axis=1)

@@ -7,8 +7,8 @@ from imgui_bundle import hello_imgui, imgui, immapp, implot
 from imgui_bundle import icons_fontawesome_4 as fa  # иконки из шрифта hello_imgui по умолчанию
 
 from .dsp import (
-    BUFFER, FS, IDEAL, MODULATIONS, bit_errors, channel_path, detect_modulation,
-    evm, find_packets, load, merge_packets,
+    BUFFER, FS, IDEAL, MODULATIONS, bit_errors, channel_path, decode, detect_modulation,
+    FRAME_BITS, evm, find_packets, load, merge_packets, read_message,
 )
 from .live import CTRL_OFFSET, LIVE_SAMPLES, UDP_PORTS, Control
 
@@ -541,24 +541,25 @@ class App:
         if len(starts) == 0:
             imgui.text_colored(WARN, "Пакеты не найдены")
             return
+        mod = self.modulation()
         if begin_props("result"):
             value("Найдено пакетов", f"{len(starts)}")
             value("Порог", f"{self.result['threshold']:.1f}")
-            mod = self.modulation()
             if mod:
                 symbols = self.result["symbols"]
                 errors = self.packet_errors(mod)
                 n_bits = symbols.shape[1] * (2 if mod == "QPSK" else 1)
-                total = errors.size * n_bits
-                ber = errors.sum() / total
+                total = errors.size * max(0, n_bits - FRAME_BITS)
                 e = evm(symbols.ravel(), mod)
                 value("EVM", f"{e:.1f} %", grade(e, 15, 35),
                       "Среднеквадратичное отклонение символов от ближайшей идеальной точки")
-                value("BER", f"{ber:.2e}", grade(ber, 1e-4, 1e-2),
-                      f"Ошибок {errors.sum()} из {total} бит (эталон - PRBS-9)")
-                ok = np.count_nonzero(errors == 0)
-                value("Без ошибок", f"{ok} из {errors.size} ({100 * ok / errors.size:.0f} %)",
-                      grade(1 - ok / errors.size, 0.05, 0.5))
+                if total:
+                    ber = errors.sum() / total
+                    value("BER (PRBS-9)", f"{ber:.2e}", grade(ber, 1e-4, 1e-2),
+                          f"Ошибок {errors.sum()} из {total} бит (эталон - PRBS-9)")
+                    ok = np.count_nonzero(errors == 0)
+                    value("PRBS без ошибок", f"{ok} из {errors.size} ({100 * ok / errors.size:.0f} %)",
+                          grade(1 - ok / errors.size, 0.05, 0.5))
                 value("Бит в пакете", f"{n_bits}")
             imgui.end_table()
         w = half_width()
@@ -569,6 +570,26 @@ class App:
         if wide_button(f"След. пакет  {fa.ICON_FA_CHEVRON_RIGHT}", w):
             self.step_packet(+1)
         tooltip("Стрелка вправо")
+        if not mod:
+            imgui.text_wrapped("Для вывода битов выберите BPSK или QPSK.")
+            return
+        i = self.current_packet()
+        bits = decode(self.result["symbols"][i:i + 1], mod)[0]
+        message, error = read_message(bits)
+        imgui.text(f"Пакет {i + 1} · {starts[i] * 1e3 / FS:.3f} мс")
+        imgui.text_colored(BAD if error else ACCENT, error or "CRC-16 OK")
+        if message is not None:
+            imgui.text_colored(WARN if error else ACCENT, f"Сообщение: {message}")
+        if imgui.collapsing_header("Принятые биты"):
+            data = (bits + ord("0")).tobytes().decode("ascii")
+            if len(bits) > FRAME_BITS:
+                imgui.text(f"PRBS-9 · ошибок {self.packet_errors(mod)[i]} из {len(bits) - FRAME_BITS}")
+            if wide_button("Копировать все биты"):
+                imgui.set_clipboard_text(data)
+            imgui.begin_child("bits", imgui.ImVec2(0, 160), CHILD_BORDERS)
+            for pos in range(0, len(data), 24):
+                imgui.text(" ".join(data[j:j + 8] for j in range(pos, pos + 24, 8)))
+            imgui.end_child()
 
     def hints(self):
         if not imgui.collapsing_header(f"{fa.ICON_FA_KEYBOARD}  Управление"):
@@ -608,16 +629,21 @@ class App:
         if self.receiver is not None and imgui.is_key_pressed(imgui.Key.space, False):
             self.paused = not self.paused
 
-    def step_packet(self, direction):
-        # Переход к соседнему пакету относительно центра текущего окна
+    def current_packet(self):
         starts = self.result["starts"]
-        center = (self.cur[0] + self.cur[1]) / 2 * FS / 1e3
-        if direction > 0:
-            i = np.searchsorted(starts, center + 1, side='left')
-        else:
-            i = np.searchsorted(starts, center - 1, side='left') - 1
-        i = int(np.clip(i, 0, len(starts) - 1))
-        self.set_view(int(starts[i]) + self.packet_samples // 2)
+        if self.receiver is not None and not self.paused:
+            return len(starts) - 1
+        center = sum(self.view or self.cur) * FS / 2000
+        return int(np.argmin(np.abs(starts - (center - self.packet_samples // 2))))
+
+    def step_packet(self, direction):
+        starts = self.result["starts"]
+        i = int(np.clip(self.current_packet() + direction, 0, len(starts) - 1))
+        if self.receiver is not None:
+            self.paused = True
+        # Разрешаем пустое поле слева, чтобы можно было выбрать и первый пакет.
+        left = int(starts[i]) + self.packet_samples // 2 - self.window // 2
+        self.view = (left * 1e3 / FS, (left + self.window) * 1e3 / FS)
 
     def amplitude_plot(self, height):
         n = len(self.signal)
@@ -714,7 +740,7 @@ class App:
         # Ошибки по времени начала пакетов: та же ось, что у графика амплитуды
         mod = self.modulation()
         has = self.result is not None and len(self.result["starts"]) and mod
-        title = f"Ошибки в пакетах ({mod})" if has else "Ошибки в пакетах (модуляция не определена)"
+        title = f"Ошибки PRBS-9 ({mod})" if has else "Ошибки в пакетах (модуляция не определена)"
         if not implot.begin_plot(f"{title}###errors", imgui.ImVec2(-1, -1),
                                  implot.Flags_.no_legend):
             return
