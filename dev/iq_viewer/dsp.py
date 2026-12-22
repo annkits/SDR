@@ -113,16 +113,23 @@ def recover_carrier(symbols, preamble, modulation):
         return data
     symbols = symbols / amplitude
     if modulation is None:
-        # На коротком участке остаточный сдвиг меньше размывает моменты.
+        # Разности фаз соседних символов устойчивее к повороту созвездия.
         prefix = symbols[len(preamble):len(preamble) + 32]
-        modulation, _, _ = detect_modulation(prefix[None, :])
+        if len(prefix) >= 8:
+            delta = prefix[1:] * np.conj(prefix[:-1])
+            coherence = abs(np.mean(np.exp(2j * np.angle(delta))))
+            modulation = "BPSK" if coherence > 0.5 else "QPSK"
+        else:
+            modulation, _, _ = detect_modulation(prefix[None, :])
 
-    alpha = 0.0315
-    beta = 0.000252
+    # Быстрая петля для меняющейся фазы. При замираниях ограничиваем усиление.
+    alpha = 0.85
+    beta = 0.09
     phase = 0.0
     omega = 0.0  # радиан на символ
     corrected = np.empty_like(symbols)
     for k, symbol in enumerate(symbols):
+        gain = max(abs(symbol), 0.2)
         y = symbol * np.exp(-1j * phase)
         corrected[k] = y
         if k < len(preamble):
@@ -133,6 +140,7 @@ def recover_carrier(symbols, preamble, modulation):
             error = (np.sign(y.real) * y.imag - np.sign(y.imag) * y.real) / np.sqrt(2)
         else:
             error = 0.0
+        error /= gain
         omega += beta * error
         phase = (phase + omega + alpha * error + np.pi) % (2 * np.pi) - np.pi
 
@@ -162,13 +170,20 @@ def find_packets(complex_signal, amplitude, sps, win, margin, modulation=None, p
     preamble_positions = np.arange(len(preamble)) - (len(preamble) - 1) / 2
     sample_positions = np.arange(packet_samples + 2 * margin)
 
-    # 1. Поиск пакетов по энергии: порог посередине между шумом и сигналом
+    # 1. Пониженный порог сохраняет фронт при замирании преамбулы.
     env = np.convolve(amplitude, np.ones(win) / win, mode='same')
     lo, hi = np.percentile(env, [5, 95])
-    above = env > (lo + hi) / 2
+    # При малом контрасте оставляем средний порог, чтобы не принимать шум за пакет.
+    threshold = lo + (0.3 if hi > 2 * lo else 0.5) * (hi - lo)
+    above = env > threshold
     rises = np.flatnonzero(above[1:] & ~above[:-1]) + 1
     # Доля отсчетов выше порога на любом отрезке - через накопленную сумму
     above_sum = np.concatenate(([0], np.cumsum(above)))
+    # На сплошном шуме исключаем частые пересечения порога без паузы перед фронтом.
+    pause = min(packet_samples // 4, 16 * win)
+    if pause:
+        before = np.maximum(0, rises - pause)
+        rises = rises[above_sum[rises] - above_sum[before] <= pause // 2]
 
     starts = []
     taus = []
@@ -183,7 +198,7 @@ def find_packets(complex_signal, amplitude, sps, win, margin, modulation=None, p
             continue
         if r < margin or r + packet_samples + margin > len(complex_signal):
             continue
-        if above_sum[r + packet_samples] - above_sum[r] < 0.8 * packet_samples:  # выброс шума
+        if above_sum[r + packet_samples] - above_sum[r] < 0.75 * packet_samples:  # выброс шума
             continue
         seg = complex_signal[r - margin:r + packet_samples + margin]
 
@@ -199,7 +214,8 @@ def find_packets(complex_signal, amplitude, sps, win, margin, modulation=None, p
         # 2. Корреляция с преамбулой: пик - начало пакета, фаза пика - фаза несущей
         search = seg[:2 * margin + len(template)]
         corr = np.correlate(search, template, mode='valid')
-        p = int(np.argmax(np.abs(corr)))
+        energy = np.convolve(np.abs(search) ** 2, np.ones(len(template)), mode="valid")
+        p = int(np.argmax(np.abs(corr) / np.sqrt(np.maximum(energy, 1e-30))))
         prefix = seg[p:p + len(template)]
         norm = np.linalg.norm(prefix) * np.sqrt(len(template))
         if norm <= 0 or abs(corr[p]) < MIN_PREAMBLE_CORRELATION * norm:
@@ -260,7 +276,7 @@ def find_packets(complex_signal, amplitude, sps, win, margin, modulation=None, p
         symbols.append(data)
 
     return {
-        "threshold": (lo + hi) / 2,
+        "threshold": threshold,
         "starts": np.array(starts, dtype=np.int64),
         "taus": taus,
         "timing_corrections": timing_corrections,
